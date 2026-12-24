@@ -27,6 +27,7 @@ import { defaultJailbreak, defaultMainPrompt, oldJailbreak, oldMainPrompt } from
 import { loadRisuAccountData } from "./drive/accounter";
 import { decodeRisuSave, RisuSaveEncoder, type toSaveType } from "./storage/risuSave";
 import { saveKV } from "./storage/saveKV";
+import { registerSaveChangeTracking } from "./storage/saveChangeTracking.svelte";
 import { AutoStorage } from "./storage/autoStorage";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
@@ -42,10 +43,12 @@ import { fetch as TauriHTTPFetch } from '@tauri-apps/plugin-http';
 import { moduleUpdate } from "./process/modules";
 import type { AccountStorage } from "./storage/accountStorage";
 import { getColdStorageItem, makeColdData } from "./process/coldstorage.svelte";
+import { attachFetchLogToResponse, pipeFetchLogEntry } from "./fetchLogPipe";
 import { isTauri, isNodeServer } from "./platform";
 import { isLocalNetworkUrl } from "./network/localNetwork";
 import { decodeProxyJobWsChunk, formatProxyStreamErrorMessage, parseProxyJobWsEvent } from "./network/proxyJobWs";
 import { getNodeServerProxyAuth } from "./storage/nodeStorage";
+import { OpfsStorage } from "./storage/opfsStorage";
 
 export const forageStorage = new AutoStorage()
 
@@ -98,10 +101,22 @@ export async function downloadFile(name: string, dat: Uint8Array | ArrayBuffer |
 }
 
 let fileCache: {
-    origin: string[], res: (Uint8Array | 'loading' | 'done')[]
+    origin: (string | null)[], res: (Uint8Array | 'loading' | 'done' | 'failed')[]
 } = {
     origin: [],
     res: []
+}
+
+/**
+ * Lets getFileSrc try a file again after it was saved, if an earlier attempt failed.
+ * Re-importing a card writes the same hash path, which would otherwise stay blank until reload.
+ */
+function forgetFailedFile(loc: string) {
+    const ind = fileCache.origin.indexOf(loc)
+    if (ind !== -1 && fileCache.res[ind] === 'failed') {
+        // Unlink the slot instead of removing it, so the indexes of other entries stay the same
+        fileCache.origin[ind] = null
+    }
 }
 
 let pathCache: { [key: string]: string } = {}
@@ -138,59 +153,62 @@ export async function getFileSrc(loc: string) {
         if (usingSw) {
             const encoded = Buffer.from(loc, 'utf-8').toString('hex')
             let ind = fileCache.origin.indexOf(loc)
-            if (ind === -1) {
-                ind = fileCache.origin.length
-                fileCache.origin.push(loc)
-                fileCache.res.push('loading')
-                try {
-                    const hasCache: boolean = (await (await fetch("/sw/check/" + encoded)).json()).able
-                    if (hasCache) {
-                        fileCache.res[ind] = 'done'
-                        return "/sw/img/" + encoded
-                    }
-                    else {
-                        const f: Uint8Array = await forageStorage.getItem(loc) as unknown as Uint8Array
-                        await fetch("/sw/register/" + encoded, {
-                            method: "POST",
-                            body: f as any
-                        })
-                        fileCache.res[ind] = 'done'
-                        await sleep(10)
-                    }
-                    return "/sw/img/" + encoded
-                } catch (error) {
-
+            if (ind !== -1) {
+                while (fileCache.res[ind] === 'loading') {
+                    await sleep(10)
                 }
+                // a failed file stays failed until the page is reloaded
+                return fileCache.res[ind] === 'done' ? "/sw/img/" + encoded : ''
             }
-            else {
-                const f = fileCache.res[ind]
-                if (f === 'loading') {
-                    while (fileCache.res[ind] === 'loading') {
-                        await sleep(10)
+            ind = fileCache.origin.length
+            fileCache.origin.push(loc)
+            fileCache.res.push('loading')
+            try {
+                const hasCache: boolean = (await (await fetch("/sw/check/" + encoded)).json()).able
+                if (!hasCache) {
+                    const f: Uint8Array = await forageStorage.getItem(loc) as unknown as Uint8Array
+                    if (!f || f.byteLength === 0) {
+                        throw new Error(`File not found: ${loc}`)
                     }
+                    const registered = await fetch("/sw/register/" + encoded, {
+                        method: "POST",
+                        body: f as any
+                    })
+                    if (!registered.ok) {
+                        throw new Error(`Failed to register file: ${loc}`)
+                    }
+                    await sleep(10)
                 }
+                fileCache.res[ind] = 'done'
                 return "/sw/img/" + encoded
+            } catch (error) {
+                fileCache.res[ind] = 'failed'
+                throw error
             }
         }
         else {
             let ind = fileCache.origin.indexOf(loc)
-            if (ind === -1) {
-                ind = fileCache.origin.length
-                fileCache.origin.push(loc)
-                fileCache.res.push('loading')
+            if (ind !== -1) {
+                while (fileCache.res[ind] === 'loading') {
+                    await sleep(10)
+                }
+                // a failed file stays failed until the page is reloaded
+                const f = fileCache.res[ind]
+                return typeof f !== 'string' ? `data:image/png;base64,${Buffer.from(f).toString('base64')}` : ''
+            }
+            ind = fileCache.origin.length
+            fileCache.origin.push(loc)
+            fileCache.res.push('loading')
+            try {
                 const f: Uint8Array = await forageStorage.getItem(loc) as unknown as Uint8Array
+                if (!f || f.byteLength === 0) {
+                    throw new Error(`File not found: ${loc}`)
+                }
                 fileCache.res[ind] = f
                 return `data:image/png;base64,${Buffer.from(f).toString('base64')}`
-            }
-            else {
-                const f = fileCache.res[ind]
-                if (f === 'loading') {
-                    while (fileCache.res[ind] === 'loading') {
-                        await sleep(10)
-                    }
-                    return `data:image/png;base64,${Buffer.from(fileCache.res[ind]).toString('base64')}`
-                }
-                return `data:image/png;base64,${Buffer.from(f).toString('base64')}`
+            } catch (error) {
+                fileCache.res[ind] = 'failed'
+                throw error
             }
         }
     } catch (error) {
@@ -255,6 +273,7 @@ export async function saveAsset(data: Uint8Array, customId: string = '', fileNam
     else {
         let form = `assets/${id}.${fileExtension}`
         const replacer = await forageStorage.setItem(form, data)
+        forgetFailedFile(form)
         if (replacer) {
             return replacer
         }
@@ -269,6 +288,9 @@ export async function saveAsset(data: Uint8Array, customId: string = '', fileNam
  * @returns {Promise<Uint8Array>} - A promise that resolves to the data of the loaded asset file.
  */
 export async function loadAsset(id: string) {
+    if (id && (typeof id !== 'string' || !id.startsWith('assets/') || id.split(/[\\/]/).includes('..'))) {
+        throw new Error('Invalid asset id')
+    }
     if (isTauri) {
         return await readFile(id, { baseDir: BaseDirectory.AppData })
     }
@@ -290,6 +312,37 @@ export let saving = $state({
 export let requiresFullEncoderReload = $state({
     state: false
 })
+
+const debounceTime = 500; // 500 milliseconds
+// a plugin that keeps patching characters would otherwise push the save back forever
+const pendingCharacterSavesMaxWait = 2000 // milliseconds
+
+const pendingCharacterSaves = new Set<string>()
+// a burst of patches is saved once, after the same quiet period as other changes
+let pendingCharacterSavesSince: number | null = null
+let pendingCharacterSavesDueAt = 0
+
+export function markCharactersForSave(chaIds: Iterable<string>) {
+    let marked = false
+    for (const chaId of chaIds) {
+        pendingCharacterSaves.add(chaId)
+        marked = true
+    }
+    if (!marked) {
+        return
+    }
+    const now = performance.now()
+    pendingCharacterSavesSince ??= now
+    // once the batch is due, later marks do not push it back
+    if (now < pendingCharacterSavesDueAt || pendingCharacterSavesDueAt === 0) {
+        pendingCharacterSavesDueAt = Math.min(now + debounceTime, pendingCharacterSavesSince + pendingCharacterSavesMaxWait)
+    }
+}
+
+function pendingCharacterSavesDue() {
+    return pendingCharacterSaves.size > 0 && performance.now() >= pendingCharacterSavesDueAt
+}
+
 export async function saveDb() {
     let changed = false
     syncDrive()
@@ -316,6 +369,7 @@ export async function saveDb() {
     const changeTracker: toSaveType = {
         character: [],
         chat: [],
+        allChats: [],
         botPreset: false,
         modules: false,
         loadouts: false,
@@ -323,7 +377,40 @@ export async function saveDb() {
         pluginCustomStorage: false
     }
 
-    let encoder = new RisuSaveEncoder()
+    //experimental: save each chat as its own block. Never with account storage.
+    const wantsSplitChats = () => {
+        try {
+            return !!getDatabase()?.splitChatSaving && !forageStorage.isAccount
+        } catch (error) {
+            return false
+        }
+    }
+
+    /** puts the dirty state of a save attempt that did not complete back into the tracker */
+    const restoreDirty = (pending: toSaveType) => {
+        for (const chaId of pending.character) {
+            if (!changeTracker.character.includes(chaId)) {
+                changeTracker.character.push(chaId)
+            }
+        }
+        for (const [chaId, chatId] of pending.chat) {
+            if (!changeTracker.chat.some((v) => v[0] === chaId && v[1] === chatId)) {
+                changeTracker.chat.push([chaId, chatId])
+            }
+        }
+        for (const chaId of pending.allChats ?? []) {
+            if (!changeTracker.allChats.includes(chaId)) {
+                changeTracker.allChats.push(chaId)
+            }
+        }
+        changeTracker.botPreset ||= pending.botPreset
+        changeTracker.modules ||= pending.modules
+        changeTracker.loadouts ||= pending.loadouts
+        changeTracker.plugins ||= pending.plugins
+        changeTracker.pluginCustomStorage ||= pending.pluginCustomStorage
+    }
+
+    let encoder = new RisuSaveEncoder({ splitChats: wantsSplitChats() })
     await encoder.init(getDatabase(), {
         compression: forageStorage.isAccount,
         kv: saveKV
@@ -333,7 +420,6 @@ export async function saveDb() {
 
         let selIdState = $state(0)
 
-        const debounceTime = 500; // 500 milliseconds
         let saveTimeout: ReturnType<typeof setTimeout> | null = null;
 
         selectedCharID.subscribe((v) => {
@@ -375,53 +461,47 @@ export async function saveDb() {
             changeTracker.pluginCustomStorage = true
             saveTimeoutExecute()
         })
-        $effect(() => {
-            for (const key in DBState.db) {
-                if (
-                    key !== 'characters' && key !== 'botPresets' && key !== 'modules' &&
-                    key !== 'loadouts' && key !== 'plugins' && key !== 'pluginCustomStorage'
-                ) {
-                    $state.snapshot(DBState.db[key])
-                }
-            }
-            if (DBState?.db?.characters?.[selIdState]) {
-                for (const key in DBState.db.characters[selIdState]) {
-                    if (key !== 'chats') {
-                        $state.snapshot(DBState.db.characters[selIdState][key])
-                    }
-                }
-                $state.snapshot(DBState.db.characters[selIdState].chats)
-                if (changeTracker.character[0] !== DBState.db.characters[selIdState]?.chaId) {
-                    changeTracker.character.unshift(DBState.db.characters[selIdState]?.chaId)
-                }
-                if (
-                    changeTracker.chat[0]?.[0] !== DBState.db.characters[selIdState]?.chaId ||
-                    changeTracker.chat[0]?.[1] !== DBState.db.characters[selIdState]?.chats[DBState.db.characters[selIdState]?.chatPage].id
-                ) {
-                    changeTracker.chat.unshift([DBState.db.characters[selIdState]?.chaId, DBState.db.characters[selIdState]?.chats[DBState.db.characters[selIdState]?.chatPage].id])
-                }
-            }
-            saveTimeoutExecute()
+
+        registerSaveChangeTracking({
+            tracker: changeTracker,
+            getDb: () => DBState.db,
+            getSelectedIndex: () => selIdState,
+            onChange: saveTimeoutExecute
         })
     })
 
     let savetrys = 0
+    let pausedForSionywLogin = false
     let lastDbData = new Uint8Array(0)
     await sleep(1000)
     while (true) {
+        if (pausedForSionywLogin) {
+            if (!changed) {
+                await sleep(500)
+                continue
+            }
+            pausedForSionywLogin = false
+        }
         //SaveKV is not reactive: it reports its own changes
-        if (!changed && !saveKV.hasDirty()) {
+        if (!changed && !saveKV.hasDirty() && !pendingCharacterSavesDue()) {
             await sleep(500)
             continue
         }
 
         saving.state = true
+        const hadChange = changed
         changed = false
         let kvDirty: string[] = []
+        let toSave: toSaveType | null = null
+        let characterDirty: string[] = []
         try {
 
+            if (encoder.splitChats !== wantsSplitChats()) {
+                //the split chat setting was toggled: rebuild every block in the new format
+                requiresFullEncoderReload.state = true
+            }
             if (requiresFullEncoderReload.state) {
-                encoder = new RisuSaveEncoder()
+                encoder = new RisuSaveEncoder({ splitChats: wantsSplitChats() })
                 await encoder.init(getDatabase(), {
                     compression: forageStorage.isAccount,
                     skipRemoteSavingOnCharacters: false,
@@ -430,13 +510,20 @@ export async function saveDb() {
                 requiresFullEncoderReload.state = false
             }
 
-            let toSave = safeStructuredClone(changeTracker)
+            toSave = safeStructuredClone(changeTracker)
+            // the current character and the current chat stay dirty, so they are always re-encoded
             changeTracker.character = changeTracker.character.length === 0 ? [] : [changeTracker.character[0]]
             changeTracker.chat = changeTracker.chat.length === 0 ? [] : [changeTracker.chat[0]]
+            changeTracker.allChats = []
             changeTracker.botPreset = false
             changeTracker.modules = false
+            changeTracker.loadouts = false
+            changeTracker.plugins = false
+            changeTracker.pluginCustomStorage = false
             if (gotChannel) {
                 //Data is saved in other tab
+                restoreDirty(toSave)
+                toSave = null
                 await sleep(1000)
                 continue
             }
@@ -445,16 +532,36 @@ export async function saveDb() {
             }
             let db = getDatabase()
             if (!db.characters) {
+                restoreDirty(toSave)
+                toSave = null
                 await sleep(1000)
                 continue
             }
 
             kvDirty = saveKV.takeDirty()
             toSave.kv = kvDirty
-            await encoder.set(db, toSave)
+            characterDirty = [...pendingCharacterSaves]
+            pendingCharacterSaves.clear()
+            pendingCharacterSavesSince = null
+            pendingCharacterSavesDueAt = 0
+            toSave.allChats ??= []
+            for (const chaId of characterDirty) {
+                if (!toSave.character.includes(chaId)) {
+                    toSave.character.push(chaId)
+                }
+                // a patch may have written any of its chats, so re-encode all of them
+                if (!toSave.allChats.includes(chaId)) {
+                    toSave.allChats.push(chaId)
+                }
+            }
+            // the encoder consumes its argument; keep toSave intact in case this attempt fails
+            await encoder.set(db, safeStructuredClone(toSave))
             const encoded = encoder.encode()
             if (!encoded) {
                 saveKV.markDirty(kvDirty)
+                restoreDirty(toSave)
+                toSave = null
+                markCharactersForSave(characterDirty)
                 await sleep(1000)
                 continue
             }
@@ -477,21 +584,174 @@ export async function saveDb() {
                 await getDbBackups()
             }
             savetrys = 0
+            toSave = null
             await saveDbKei()
             await sleep(500)
         } catch (error) {
             //the KV blocks were not written; encode them again on the next attempt
             saveKV.markDirty(kvDirty)
+            //same for characters and chats that were dirty
+            if (toSave) {
+                restoreDirty(toSave)
+                toSave = null
+            }
+            markCharactersForSave(characterDirty)
+            const isSionywLoginRequired = typeof error === 'string' && error.startsWith('Sionyw login required.')
+            if (isSionywLoginRequired) {
+                pausedForSionywLogin = true
+                savetrys = 0
+                console.error(error)
+                await sleep(1000)
+                saving.state = false
+                continue
+            }
             savetrys += 1
-            if (savetrys > 4) {
+            const repeatsPendingRetry = !hadChange && kvDirty.length === 0 && savetrys > 5
+            if (savetrys > 4 && !repeatsPendingRetry) {
                 alertError(error)
             }
             else {
                 console.error(error)
             }
+            await sleep(1000)
         }
 
         saving.state = false
+    }
+}
+
+const dbBackupPrefix = 'database/dbbackup-'
+const dbBackupSuffix = '.bin'
+const webLocalForageDbName = 'risuai'
+const webLocalForageStoreName = 'keyvaluepairs'
+
+function parseDbBackupKey(key: string): number | null {
+    if (!key.startsWith(dbBackupPrefix) || !key.endsWith(dbBackupSuffix)) {
+        return null
+    }
+
+    const valueText = key.slice(dbBackupPrefix.length, -dbBackupSuffix.length)
+
+    if (!/^\d+$/.test(valueText)) {
+        return null
+    }
+
+    const value = Number(valueText)
+
+    return Number.isNaN(value) ? null : value
+}
+
+function openWebLocalForageDb(): Promise<IDBDatabase | null> {
+    if (typeof indexedDB === 'undefined') {
+        return Promise.resolve(null)
+    }
+
+    return new Promise((resolve) => {
+        const request = indexedDB.open(webLocalForageDbName)
+
+        request.onerror = () => {
+            resolve(null)
+        }
+
+        request.onsuccess = () => {
+            resolve(request.result)
+        }
+    })
+}
+
+async function canUseIndexedDbBackupFastPath(): Promise<boolean> {
+    if (isNodeServer) {
+        return false
+    }
+
+    await forageStorage.Init()
+
+    if (forageStorage.isAccount) {
+        return false
+    }
+
+    if (forageStorage.realStorage instanceof OpfsStorage) {
+        return false
+    }
+
+    const driver = (forageStorage.realStorage as { driver?: () => string }).driver?.()
+
+    return driver === 'asyncStorage'
+}
+
+async function getDbBackupsFromIndexedDB(): Promise<number[] | null> {
+    const db = await openWebLocalForageDb()
+
+    if (!db) {
+        return null
+    }
+
+    try {
+        if (!db.objectStoreNames.contains(webLocalForageStoreName)) {
+            return null
+        }
+
+        const backups: number[] = []
+
+        await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction(webLocalForageStoreName, 'readonly')
+            const store = tx.objectStore(webLocalForageStoreName)
+            // Use U+FFFF as an upper-bound sentinel to scan only keys with this prefix.
+            const range = IDBKeyRange.bound(dbBackupPrefix, dbBackupPrefix + '\uffff')
+            const request = store.openKeyCursor(range)
+
+            request.onerror = () => reject(request.error)
+
+            request.onsuccess = () => {
+                const cursor = request.result
+
+                if (!cursor) {
+                    resolve()
+                    return
+                }
+
+                const backup = parseDbBackupKey(String(cursor.key))
+
+                if (backup !== null) {
+                    backups.push(backup)
+                }
+
+                cursor.continue()
+            }
+        })
+
+        backups.sort((a, b) => b - a)
+
+        const deleteKeys: string[] = []
+
+        while (backups.length > 20) {
+            const last = backups.pop()
+
+            if (last !== undefined) {
+                deleteKeys.push(`${dbBackupPrefix}${last}${dbBackupSuffix}`)
+            }
+        }
+
+        if (deleteKeys.length > 0) {
+            await new Promise<void>((resolve, reject) => {
+                const tx = db.transaction(webLocalForageStoreName, 'readwrite')
+                const store = tx.objectStore(webLocalForageStoreName)
+
+                for (const key of deleteKeys) {
+                    store.delete(key)
+                }
+
+                tx.oncomplete = () => resolve()
+                tx.onerror = () => reject(tx.error)
+                tx.onabort = () => reject(tx.error)
+            })
+        }
+
+        return backups
+    } catch {
+        return null
+    } finally {
+        db.close()
     }
 }
 
@@ -512,7 +772,7 @@ export async function getDbBackups() {
             if (key.name.startsWith("dbbackup-")) {
                 let da = key.name.substring(9)
                 da = da.substring(0, da.length - 4)
-                backups.push(parseInt(da))
+                backups.push(parseInt(da, 10))
             }
         }
         backups.sort((a, b) => b - a)
@@ -523,17 +783,28 @@ export async function getDbBackups() {
         return backups
     }
     else {
-        const keys = await forageStorage.keys()
+        if (await canUseIndexedDbBackupFastPath()) {
+            const indexedBackups = await getDbBackupsFromIndexedDB()
 
+            if (indexedBackups) {
+                return indexedBackups
+            }
+        }
+
+        const keys = await forageStorage.keys()
         const backups = keys
-            .filter(key => key.startsWith('database/dbbackup-'))
-            .map(key => parseInt(key.slice(18, -4)))
-            .sort((a, b) => b - a);
+            .map(parseDbBackupKey)
+            .filter((key): key is number => key !== null)
+            .sort((a, b) => b - a)
 
         while (backups.length > 20) {
             const last = backups.pop()
-            await forageStorage.removeItem(`database/dbbackup-${last}.bin`)
+
+            if (last !== undefined) {
+                await forageStorage.removeItem(`${dbBackupPrefix}${last}${dbBackupSuffix}`)
+            }
         }
+
         return backups
     }
 }
@@ -1179,9 +1450,10 @@ export function getFetchLogs() {
  * 
  * @param {string} url - The URL to open.
  */
-export function openURL(url: string) {
+export function openURL(url: string): Promise<void> | void {
     if (isTauri) {
-        open(url)
+        // returned so callers that await it see a failed launch
+        return open(url)
     }
     else {
         window.open(url, "_blank")
@@ -1515,20 +1787,13 @@ export class AppendableBuffer {
 
 /**
  * Pipes the fetch log to a readable stream.
- * @param {number} fetchLogIndex - The index of the fetch log.
+ * @param {number | fetchLog} fetchLogTarget - The fetch log entry (or index) to populate.
  * @param {ReadableStream<Uint8Array>} readableStream - The readable stream to pipe.
  * @returns {ReadableStream<Uint8Array>} - The new readable stream.
  */
-const pipeFetchLog = (fetchLogIndex: number, readableStream: ReadableStream<Uint8Array>) => {
-    
-    const splited = readableStream.tee();
-    
-    (async () => {
-        const text = await (new Response(splited[0])).text()
-        fetchLog[fetchLogIndex].response = text
-    })()
-    
-    return splited[1]
+const pipeFetchLog = (fetchLogTarget: number | fetchLog, readableStream: ReadableStream<Uint8Array>) => {
+    const entry = typeof fetchLogTarget === 'number' ? fetchLog[fetchLogTarget] : fetchLogTarget
+    return pipeFetchLogEntry(entry, readableStream)
 }
 
 async function fetchViaProxyJobWs(url: string, arg: {
@@ -1538,7 +1803,7 @@ async function fetchViaProxyJobWs(url: string, arg: {
     signal?: AbortSignal,
     requestTimeoutMs?: number,
     chatId?: string,
-    fetchLogIndex?: number | null
+    fetchLogEntry?: fetchLog | null
 }): Promise<Response> {
     const auth = await getNodeServerProxyAuth();
 
@@ -1601,7 +1866,7 @@ async function fetchViaProxyJobWs(url: string, arg: {
             }
         }
     });
-    const pipedReadable = arg.fetchLogIndex != null ? pipeFetchLog(arg.fetchLogIndex, readable) : readable;
+    const pipedReadable = arg.fetchLogEntry != null ? pipeFetchLog(arg.fetchLogEntry, readable) : readable;
 
     const ensureHeadersReady = () => {
         if (!headersReady) {
@@ -1707,6 +1972,10 @@ async function fetchViaProxyJobWs(url: string, arg: {
 
     await waitHeaders;
     requestSignal?.removeEventListener('abort', abortHandler);
+    if (arg.fetchLogEntry != null) {
+        arg.fetchLogEntry.status = status;
+        arg.fetchLogEntry.success = status >= 200 && status < 300;
+    }
     return new Response(pipedReadable, {
         status,
         headers: new Headers(responseHeaders)
@@ -1797,9 +2066,9 @@ export async function fetchNative(url: string, arg: {
     const timeoutSignal = buildTimeoutSignal(arg.signal, arg.requestTimeoutMs)
     const requestSignal = timeoutSignal.signal
     const shouldLogFetch = arg.logFetch ?? true
-    let fetchLogIndex: number | null = null
+    let fetchLogEntry: fetchLog | null = null
     if (shouldLogFetch) {
-        fetchLogIndex = addFetchLog({
+        const fetchLogIndex = addFetchLog({
             body: new TextDecoder().decode(realBody),
             headers: arg.headers,
             response: 'Streamed Fetch',
@@ -1808,15 +2077,17 @@ export async function fetchNative(url: string, arg: {
             resType: 'stream',
             chatId: arg.chatId,
         })
+        fetchLogEntry = fetchLog[fetchLogIndex] ?? null
     }
     try {
         if (window.userScriptFetch && !throughProxy) {
-            return await window.userScriptFetch(url, {
+            const r = await window.userScriptFetch(url, {
             body: realBody as any,
             headers: headers,
             method: arg.method,
             signal: requestSignal
         })
+            return attachFetchLogToResponse(fetchLogEntry, r)
         }
         else if (isTauri) {
         fetchIndex++
@@ -1906,11 +2177,13 @@ export async function fetchNative(url: string, arg: {
             async start(controller) {
                 try {
                     while (!resolved || nativeFetchData[fetchId].length > 0) {
-                        if (nativeFetchData[fetchId].length > 0) {
-                            const data = nativeFetchData[fetchId].shift()
+                        // Drain everything that arrived since the last tick and hand it over as one chunk,
+                        // so a busy renderer pays the per-chunk parse/render cost once per tick, not once per network chunk.
+                        const pending = nativeFetchData[fetchId].splice(0)
+                        const parts: Buffer[] = []
+                        for (const data of pending) {
                             if (data.type === 'chunk') {
-                                const chunk = Buffer.from(data.body, 'base64')
-                                controller.enqueue(chunk as unknown as Uint8Array)
+                                parts.push(Buffer.from(data.body, 'base64'))
                             }
                             if (data.type === 'headers') {
                                 resHeaders = data.body
@@ -1919,6 +2192,10 @@ export async function fetchNative(url: string, arg: {
                             if (data.type === 'end') {
                                 resolved = true
                             }
+                        }
+                        if (parts.length > 0) {
+                            const chunk = parts.length === 1 ? parts[0] : Buffer.concat(parts)
+                            controller.enqueue(chunk as unknown as Uint8Array)
                         }
                         await sleep(10)
                     }
@@ -1933,8 +2210,8 @@ export async function fetchNative(url: string, arg: {
         })
 
         let readableStream = tauriReadableStream
-        if (shouldLogFetch && fetchLogIndex !== null) {
-            readableStream = pipeFetchLog(fetchLogIndex, tauriReadableStream)
+        if (shouldLogFetch && fetchLogEntry !== null) {
+            readableStream = pipeFetchLog(fetchLogEntry, tauriReadableStream)
         }
 
         while (resHeaders === null && !resolved) {
@@ -1947,6 +2224,11 @@ export async function fetchNative(url: string, arg: {
 
         if (error !== '') {
             throw new Error(error)
+        }
+
+        if (fetchLogEntry !== null) {
+            fetchLogEntry.status = status
+            fetchLogEntry.success = status >= 200 && status < 300
         }
 
         return new Response(readableStream, {
@@ -1972,7 +2254,7 @@ export async function fetchNative(url: string, arg: {
                     signal: requestSignal,
                     requestTimeoutMs: arg.requestTimeoutMs,
                     chatId: arg.chatId,
-                    fetchLogIndex
+                    fetchLogEntry
                 });
             } catch (wsErr) {
                 console.warn('[ProxyJobWS] fallback to /proxy2 due to error:', wsErr);
@@ -2001,18 +2283,16 @@ export async function fetchNative(url: string, arg: {
             signal: requestSignal
         })
 
-        return new Response(r.body, {
-            headers: r.headers,
-            status: r.status
-        })
+        return attachFetchLogToResponse(fetchLogEntry, r)
     }
     else {
-        return await fetch(url, {
+        const r = await fetch(url, {
             body: realBody as any,
             headers: headers,
             method: arg.method,
             signal: requestSignal,
         })
+        return attachFetchLogToResponse(fetchLogEntry, r)
     }
     } finally {
         timeoutSignal.cleanup()

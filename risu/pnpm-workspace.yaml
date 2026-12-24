@@ -1,13 +1,15 @@
 sideEffectsCache: false
 ignoreScripts: false
 minimumReleaseAge: 4320
+minimumReleaseAgeExclude:
+  - '@panpka/rapidcbs'
 
 allowBuilds:
   '@swc/core': true
   core-js: true
   esbuild: true
   msgpackr-extract: true
-  onnxruntime-node: true
+  onnxruntime-node: false
   protobufjs: true
   sharp: false
   workerd: true

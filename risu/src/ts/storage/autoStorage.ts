@@ -9,6 +9,7 @@ import { AccountStorage } from "./accountStorage"
 import { decodeRisuSave, encodeRisuSave } from "./risuSave";
 import { saveKV } from "./saveKV";
 import { language } from "src/lang"
+import { isSionywActive } from "../sionyw"
 
 export class AutoStorage{
     isAccount:boolean = false
@@ -39,14 +40,26 @@ export class AutoStorage{
     }
 
     async checkAccountSync(){
-        let db = getDatabase({ snapshot: true })
         if(this.isAccount){
             return true
         }
-        if(localStorage.getItem('dosync') === 'avoid'){
+
+        const syncMode = localStorage.getItem('dosync')
+        if(syncMode === 'avoid'){
             return false
         }
-        if((localStorage.getItem('dosync') === 'sync' || db?.account?.useSync) && (localStorage.getItem('accountst') !== 'able')){
+
+        const accountState = localStorage.getItem('accountst')
+        if(accountState === 'able'){
+            localStorage.setItem('accountst', 'able')
+            this.realStorage = new AccountStorage()
+            this.isAccount = true
+            return false
+        }
+
+        const shouldSync = syncMode === 'sync' || getDatabase().account?.useSync
+        if(shouldSync){
+            const db = getDatabase({ snapshot: true })
             const keys = (await this.realStorage.keys()).filter((key) => {
                 return key !== 'database/database.bin'
                     && !key.startsWith('coldstorage/')
@@ -71,7 +84,10 @@ export class AutoStorage{
                         msg: ""
                     })
                     localStorage.setItem('accountst', 'able')
-                    localStorage.setItem('fallbackRisuToken',JSON.stringify(db.account))
+                    if(!isSionywActive()){
+                        // a sionyw login has no legacy token; a fallback copy could later shadow it
+                        localStorage.setItem('fallbackRisuToken',JSON.stringify(db.account))
+                    }
                     this.isAccount = true
                     return true
                 }
@@ -157,15 +173,13 @@ export class AutoStorage{
             })
 
             localStorage.setItem('accountst', 'able')
-            localStorage.setItem('fallbackRisuToken',JSON.stringify(db.account))
+            if(!isSionywActive()){
+                // a sionyw login has no legacy token; a fallback copy could later shadow it
+                localStorage.setItem('fallbackRisuToken',JSON.stringify(db.account))
+            }
             this.isAccount = true
             await localforage.clear()
             return true
-        }
-        else if(localStorage.getItem('accountst') === 'able'){
-            localStorage.setItem('accountst', 'able')
-            this.realStorage = new AccountStorage()
-            this.isAccount = true
         }
         return false
     }
